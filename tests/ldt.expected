@@ -1,0 +1,10 @@
+set_ldt: ok
+get_ldt: 1, same 1
+fs is the selector: 1
+fs:[0] 11111111 fs:[8] 33333333
+written through fs: cafef00d
+push fs: 1
+sigaltstack: 0
+handler on the alternate stack: 1, size back 1, flags 0
+fs in the handler 1, after it 1, fs:[0] 11111111
+back to 0x1f: 1

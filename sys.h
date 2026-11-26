@@ -47,6 +47,11 @@ int sys_host_range(Cpu *c, uint32_t a, uint32_t len, const char *was);
 void sys_mem_note(Cpu *c, char kind, uint32_t a, uint32_t len);
 void sys_mem_show(uint32_t addr);
 
+/* segment registers (sreg as in the ModRM reg field: 0 es, 1 cs, 2 ss, 3 ds, 4 fs, 5 gs): the selector the guest
+   reads, and loading one (fs/gs from the local descriptor table set their base, others are ignored) */
+uint32_t seg_get(Cpu *c, int sreg);
+void seg_set(Cpu *c, int sreg, uint32_t sel);
+
 /* synchronous exception of the guest (sig, si_code) at c->eip: 1 = delivered to its handler (pending, the
    dispatcher builds the frame), 0 = reported, program finished; g_end_signal is then the signal rosetta ends with */
 int sys_signal(Cpu *c, int sig, int code, const char *reason);
@@ -55,6 +60,9 @@ extern int g_end_signal;
 /* memory fault of guest code (SIGSEGV/SIGBUS, si_code, fault address; exact = state is exact): 1 = pending for the
    guest's handler, 0 = no handler (or blocked) */
 int sys_fault(Cpu *c, int sig, int code, uint32_t addr, int exact);
+/* Intel error code of the memory fault being reported (main.c memfault sets it before sys_fault): bit 1 write,
+   bit 0 protection (page present), bit 2 user mode; goes with trap number 14 into the signal frame */
+extern uint32_t g_fault_err;
 /* approximate fault (translated code) for a guest handler that may return: the host context goes into a nested run of
    the handler, afterwards the faulting PowerPC instruction runs again. 1: ctx (the host signal handler's) changed */
 int sys_fault_nest(Cpu *c, int sig, int code, uint32_t addr, void *ctx);

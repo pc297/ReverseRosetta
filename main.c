@@ -161,6 +161,15 @@ static void memfault(int sig, siginfo_t *info, void *k)
         int exact;
         /* first: a write to a JIT code page the translator protected (jit.c, smc) */
         if (jit_smc_fault((uint32_t)(uintptr_t)info->si_addr, k, c->host_thread == (void *)pthread_self() ? c : 0)) return;
+        {   /* Intel page fault error code for the guest's handler (Wine reads it): user mode, write, protection */
+            ucontext_t *u = (ucontext_t *)k;
+#if __DARWIN_UNIX03
+            uint32_t dsisr = (uint32_t)u->uc_mcontext->__es.__dsisr;
+#else
+            uint32_t dsisr = (uint32_t)u->uc_mcontext->es.dsisr;
+#endif
+            g_fault_err = 4 | ((dsisr & 0x02000000) ? 2 : 0) | ((dsisr & 0x08000000) ? 1 : 0);
+        }
         if (c->fault_jmp && c->host_thread == (void *)pthread_self() && (exact = jit_fault_state(c, k)) >= 0) {
             /* translated code: the handler runs nested, then the faulting instruction again (sys.c) */
             if (!exact && sys_fault_nest(c, sig, info->si_code, (uint32_t)(uintptr_t)info->si_addr, k)) return;

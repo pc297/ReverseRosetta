@@ -607,7 +607,8 @@ static uint32_t thread_state_reply(uint8_t *m, uint32_t size)
     w[k++] = 0x1f;                                      /* ss */
     w[k++] = flags_fetch(t);
     w[k++] = t->eip;
-    w[k++] = 0x17; w[k++] = 0x1f; w[k++] = 0x1f; w[k++] = 0x1f; w[k++] = 0x37;   /* cs ds es fs gs as on Intel Leopard */
+    w[k++] = 0x17; w[k++] = 0x1f; w[k++] = 0x1f;       /* cs ds es as on Intel Leopard */
+    w[k++] = seg_get(t, 4); w[k++] = seg_get(t, 5);     /* fs gs as loaded (Wine: TEB selector) */
     h->msgh_bits = MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND_ONCE);
     h->msgh_remote_port = MACH_PORT_NULL;
     h->msgh_id = THREAD_GET_STATE + 100;

@@ -577,11 +577,18 @@ static inline __attribute__((always_inline)) int step_core(Cpu *c)
         reg_write(c, b.reg, g, rm_read(c, &b, g, &a));
         break;
     }
-    case 0x8c:                              /* mov r/m16, sreg: flat model, fixed selectors */
-        v = b.reg == 5 ? 0x37 : b.reg == 1 ? 0x17 : 0x1f;
+    case 0x06: case 0x0e: case 0x16: case 0x1e:   /* push es/cs/ss/ds (Wine saves the segments in contexts) */
+        push(c, seg_get(c, op == 0x06 ? 0 : op == 0x0e ? 1 : op == 0x16 ? 2 : 3));
+        break;
+    case 0x07: case 0x17: case 0x1f:        /* pop es/ss/ds: flat model, the value is dropped */
+        pop(c);
+        break;
+    case 0x8c:                              /* mov r/m16, sreg: flat model, fs/gs as loaded (sys.c) */
+        v = seg_get(c, b.reg);
         if (b.mem) st16(addr(c, &b), v); else reg_write(c, b.rm, b.mem ? 2 : sz, v);
         break;
-    case 0x8e:                              /* mov sreg, r/m16: ignored (the system call sets the base) */
+    case 0x8e:                              /* mov sreg, r/m16: fs/gs from the local descriptor table (Wine) */
+        seg_set(c, b.reg, b.mem ? ld16(addr(c, &b)) : reg_read(c, b.rm, 2));
         break;
     case 0x8d:
         reg_write(c, b.reg, sz, addr_no_seg(c, &b));
@@ -659,6 +666,16 @@ static inline __attribute__((always_inline)) int step_core(Cpu *c)
         break;
     case 0xc3:
         following = pop(c);
+        break;
+    case 0xcf:                              /* iret (same privilege, flat): eip, cs, eflags (Wine's NtContinue) */
+        following = pop(c);
+        pop(c);
+        flags_set(c, (pop(c) & (F_ARITH | F_DF | F_TF | 0x40000 | 0x200000)) | F_IF);
+        break;
+    case 0xca: case 0xcb:                   /* lret [imm16]: eip, cs (flat model) */
+        following = pop(c);
+        pop(c);
+        if (op == 0xca) c->r[ESP] += b.imm & 0xffff;
         break;
     case 0xc6: case 0xc7: {
         int g = op == 0xc6 ? 1 : sz;
@@ -795,10 +812,10 @@ static inline __attribute__((always_inline)) int step_core(Cpu *c)
         if (b.mem) st8(addr(c, &b), v); else reg_write(c, b.rm, 1, v);
         break;
     case OP_0F | 0xa0: case OP_0F | 0xa8:   /* push fs/gs */
-        push(c, op == (OP_0F | 0xa8) ? 0x37 : 0x1f);
+        push(c, seg_get(c, op == (OP_0F | 0xa8) ? 5 : 4));
         break;
-    case OP_0F | 0xa1: case OP_0F | 0xa9:
-        pop(c);
+    case OP_0F | 0xa1: case OP_0F | 0xa9:   /* pop fs/gs */
+        seg_set(c, op == (OP_0F | 0xa9) ? 5 : 4, pop(c));
         break;
     case OP_0F | 0xa2:
         cpuid(c);

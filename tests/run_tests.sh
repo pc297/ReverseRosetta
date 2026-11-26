@@ -88,6 +88,8 @@ t_calc()  { ./rosetta ./calculate; }
 r_calc()  { ./calculate.ppc; }
 t_id()    { ./rosetta ./identity; }
 r_id()    { cat ../tests/identity.expected; }
+t_ldt()   { ./rosetta ./ldt; ROSETTA_INTERP=1 ./rosetta ./ldt; }
+r_ldt()   { cat ../tests/ldt.expected ../tests/ldt.expected; }
 t_mmx()   { ROSETTA_THRESHOLD=1 ./rosetta ./mmx_ops; }
 r_mmx()   { cat ../tests/mmx_ops.expected; }
 t_remap() { ./rosetta ./remap; ./rosetta ./remap; ROSETTA_THRESHOLD=1 ./rosetta ./remap; }   # second run: translation cache
@@ -173,6 +175,7 @@ same "exceptions, interpreter only" t_flti r_flt
 same "exceptions, translated at once" t_fltj r_flt
 same "memory fault handler that returns (exact in the interpreter and translated; the old way ends)" t_fltr r_fltr
 same "processor identity (Intel Core Duo, SSE3)" t_id r_id
+same "local descriptor table and %fs, sigaltstack (Wine's thread block), translated and interpreted" t_ldt r_ldt
 same "code replaced by remapping and writing (with translation cache)" t_remap r_remap
 same "translation cache: another file at the address of inlined code" t_remapc r_remapc
 same "signal without handler terminates" t_sige r_sige

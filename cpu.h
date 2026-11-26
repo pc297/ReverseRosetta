@@ -97,6 +97,12 @@ typedef struct Cpu {
     uint8_t mm[8][16] __attribute__((aligned(16)));   /* MMX registers, raw Intel bytes in the first 8 of each 16 (the
                                      translator loads them with lvx; apart from the x87 stack: programs separate the two
                                      with emms; sse.c) */
+    /* segment selectors loaded by the guest (sys.c seg_set): 0 = the default of Intel Leopard (fs 0x1f, gs 0x37).
+       A selector of the local descriptor table (i386_set_ldt) sets fs_base/gs_base to its base (Wine: TEB in %fs) */
+    uint32_t fs_sel, gs_sel;
+    /* alternate signal stack of this thread (sigaltstack; handlers with SA_ONSTACK run on it: Wine finds its thread
+       block from the stack pointer there). alt_size 0 or alt_flags SS_DISABLE: none */
+    uint32_t alt_sp, alt_size, alt_flags;
 } Cpu;
 
 /* ---------- guest memory ---------- */

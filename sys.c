@@ -976,7 +976,10 @@ volatile uint32_t g_sig_pending;
 uint32_t g_sig_mask;
 static uint32_t g_sig_after, g_sig_after_valid;   /* sigsuspend: mask that applies again after the handler */
 static int g_sig_eip_set;                   /* sigreturn has set eip/esp: sysenter leaves them as they are */
-static struct { int code, pid, uid, status; uint32_t addr, val; } g_sig_info[32];
+/* per signal: siginfo fields and the Intel exception state of synchronous ones (trap number, error code, fault
+   address: mcontext __es, which Wine's handlers read to tell access violations from illegal instructions) */
+static struct { int code, pid, uid, status; uint32_t addr, val, trapno, err; } g_sig_info[32];
+uint32_t g_fault_err = 4;
 
 #define MCTX32 600
 #define UC_TRAD 1
@@ -1076,6 +1079,7 @@ static void sig_schedule(int sig, int code)
     if (sig <= 0 || sig >= 32) return;
     g_sig_info[sig].code = code; g_sig_info[sig].pid = getpid(); g_sig_info[sig].uid = (int)getuid();
     g_sig_info[sig].status = 0; g_sig_info[sig].addr = 0; g_sig_info[sig].val = 0;
+    g_sig_info[sig].trapno = 0; g_sig_info[sig].err = 0;
     __sync_fetch_and_or(&g_sig_pending, SIG_BIT(sig));
     sig_wake();
 }
@@ -1115,6 +1119,9 @@ int sys_signal(Cpu *c, int sig, int code, const char *reason)
     if (g_handler[sig] > 1 && !(g_sig_mask & SIG_BIT(sig))) {
         sig_schedule(sig, code);
         g_sig_info[sig].addr = c->eip;
+        /* Intel trap numbers (xnu i386/trap.h): divide 0, int3 3, invalid opcode 6, general protection 13 */
+        g_sig_info[sig].trapno = sig == SIGFPE ? 0 : sig == SIGTRAP ? 3 : sig == SIGILL && code == 3 /* ILL_PRVOPC */ ? 13 : 6;
+        g_sig_info[sig].err = 0;
         return 1;
     }
     {
@@ -1146,6 +1153,8 @@ int sys_fault(Cpu *c, int sig, int code, uint32_t addr, int exact)
     if ((sig != SIGSEGV && sig != SIGBUS) || g_handler[sig] <= 1 || (g_sig_mask & SIG_BIT(sig))) return 0;
     sig_schedule(sig, code);
     g_sig_info[sig].addr = addr;
+    g_sig_info[sig].trapno = 14;            /* page fault */
+    g_sig_info[sig].err = g_fault_err;
     g_fault_loose = exact ? 0 : sig;
     return 1;
 }
@@ -1169,6 +1178,7 @@ typedef struct {
     struct __darwin_mcontext mc;
     int flavor, sig, code, done, escaped;
     uint32_t addr, uctx, outer_esp, eip0;  /* the guest frame of the handler, esp and eip it was built from */
+    uint32_t err;                           /* Intel page fault error code (g_fault_err) */
     unsigned long flushes;
     Cpu saved;                              /* Cpu as the suspended translated code has it */
 } Nest;
@@ -1194,7 +1204,7 @@ int sys_fault_nest(Cpu *c, int sig, int code, uint32_t addr, void *ctx)
     memcpy(&n->mc, u->uc_mcontext, u->uc_mcsize);
     n->uc.uc_mcontext = &n->mc;
     n->flavor = u->uc_mcsize == sizeof(struct __darwin_mcontext) ? HOST_UC_FLAVOR_VEC : HOST_UC_FLAVOR;
-    n->sig = sig; n->code = code; n->addr = addr;
+    n->sig = sig; n->code = code; n->addr = addr; n->err = g_fault_err;
     n->flushes = jit_flushes();
     c->nest = n;
     /* leave the signal handler into fault_upcall(c) on the same stack, well below the frames of the fault and of
@@ -1239,6 +1249,8 @@ static void fault_upcall(Cpu *c)
     n->eip0 = c->eip;
     sig_schedule(n->sig, n->code);
     g_sig_info[n->sig].addr = n->addr;
+    g_sig_info[n->sig].trapno = 14;
+    g_sig_info[n->sig].err = n->err;
     if (_setjmp(jb)) interp_fault_landing(c);     /* a fault in the handler itself: delivered below, nested further */
     c->fault_jmp = (void *)jb;
     while (!n->done && !c->finished) {
@@ -1295,7 +1307,7 @@ static void fault_upcall(Cpu *c)
 void sig_deliver(Cpu *c)
 {
     uint32_t ready = g_sig_pending & ~g_sig_mask, h, sp, mctx, sinfo, uctx, fp, f, saved, fl;
-    int sig, k;
+    int sig, k, alt_have, alt_on;
     if (!ready) return;
     for (sig = 1; sig < 32 && !(ready & SIG_BIT(sig)); sig++) ;
     if (sig >= 32) return;
@@ -1311,6 +1323,9 @@ void sig_deliver(Cpu *c)
     xmm_intel(c);
     fl = flags_fetch(c);
     sp = c->r[ESP];
+    alt_have = c->alt_size && !(c->alt_flags & SS_DISABLE);
+    alt_on = alt_have && sp - c->alt_sp < c->alt_size;
+    if ((g_handler_flags[sig] & SA_ONSTACK) && alt_have && !alt_on) { sp = c->alt_sp + c->alt_size; alt_on = 1; }
     sp -= MCTX32; mctx = sp;
     sp -= 64; sinfo = sp;
     sp -= 32; uctx = sp;
@@ -1321,15 +1336,20 @@ void sig_deliver(Cpu *c)
     st32(fp + 8, (g_handler_flags[sig] & SA_SIGINFO) ? UC_FLAVOR : UC_TRAD);
     st32(fp + 12, (uint32_t)sig); st32(fp + 16, sinfo); st32(fp + 20, uctx);
     nest_frame(c, sig, uctx);
-    /* ucontext32 */
-    st32(uctx, 0); st32(uctx + 4, saved); st32(uctx + 8, fp); st32(uctx + 12, 0); st32(uctx + 16, 0);
+    /* ucontext32: onstack, sigmask, stack (sp, size, flags), link, mcsize, mcontext */
+    st32(uctx, (uint32_t)alt_on); st32(uctx + 4, saved);
+    if (alt_have) { st32(uctx + 8, c->alt_sp); st32(uctx + 12, c->alt_size); st32(uctx + 16, alt_on ? SS_ONSTACK : 0); }
+    else { st32(uctx + 8, fp); st32(uctx + 12, 0); st32(uctx + 16, 0); }
     st32(uctx + 20, 0); st32(uctx + 24, MCTX32); st32(uctx + 28, mctx);
-    /* mcontext32: exception (12), registers (64): eax ebx ecx edx edi esi ebp esp ss eflags eip cs ds es fs gs */
+    /* mcontext32: exception (12: trapno, err, faultvaddr), registers (64): eax ebx ecx edx edi esi ebp esp ss eflags
+       eip cs ds es fs gs */
     memset((void *)(uintptr_t)mctx, 0, MCTX32);
+    st32(mctx, g_sig_info[sig].trapno); st32(mctx + 4, g_sig_info[sig].err);
+    st32(mctx + 8, g_sig_info[sig].trapno == 14 ? g_sig_info[sig].addr : 0);
     st32(mctx + 12, c->r[EAX]); st32(mctx + 16, c->r[EBX]); st32(mctx + 20, c->r[ECX]); st32(mctx + 24, c->r[EDX]);
     st32(mctx + 28, c->r[EDI]); st32(mctx + 32, c->r[ESI]); st32(mctx + 36, c->r[EBP]); st32(mctx + 40, c->r[ESP]);
     st32(mctx + 44, 0x1f); st32(mctx + 48, fl); st32(mctx + 52, c->eip); st32(mctx + 56, 0x17);
-    st32(mctx + 60, 0x1f); st32(mctx + 64, 0x1f); st32(mctx + 68, 0x1f); st32(mctx + 72, 0x37);
+    st32(mctx + 60, 0x1f); st32(mctx + 64, 0x1f); st32(mctx + 68, seg_get(c, 4)); st32(mctx + 72, seg_get(c, 5));
     /* floating point (524 from +76): fcw +8, fsw +10, mxcsr +32, stmm0 +40 (here: double in guest byte order),
        xmm0 +168; TOP and depth of the x87 stack in the reserved area (+296) for sigreturn */
     f = mctx + 76;
@@ -1372,6 +1392,8 @@ static void sig_back(Cpu *c, uint32_t uctx)
     c->r[EDI] = ld32(mctx + 28); c->r[ESI] = ld32(mctx + 32); c->r[EBP] = ld32(mctx + 36); c->r[ESP] = ld32(mctx + 40);
     flags_set(c, ld32(mctx + 48) & ~F_TF);
     c->eip = ld32(mctx + 52);
+    if (ld32(mctx + 68) != seg_get(c, 4)) seg_set(c, 4, ld32(mctx + 68));    /* the handler may change %fs (Wine) */
+    if (ld32(mctx + 72) != seg_get(c, 5)) seg_set(c, 5, ld32(mctx + 72));
     if (ld32(f + 308) == FAULT_LOOSE && c->eip == ld32(f + 312)) {
         /* the handler of an approximate memory fault returns to the faulting place: natively the instruction would
            fault again; the state of the translated block is not known exactly, so end as the kernel would end a
@@ -1945,12 +1967,33 @@ void sys_bsd(Cpu *c, int sysenter)
     sys_t1(nr, t0);
 }
 
+/* ROSETTA_TRACE_SYS=n: who makes system call n (debugging): the guest's frame chain (ebp) of the first 8 calls and
+   of every 256th after them, as return addresses */
+static void sys_trace_chain(Cpu *c, uint32_t n)
+{
+    static int want = -2;
+    static unsigned long seen;
+    uint32_t fp = c->r[EBP], ret;
+    int d;
+    if (want == -2) { const char *s = getenv("ROSETTA_TRACE_SYS"); want = s ? atoi(s) : -1; }
+    if ((int)n != want || (seen++ >= 8 && (seen & 255))) return;
+    fprintf(stderr, "[trace %u #%lu] eip %08x ret %08x chain", n, seen, c->eip, ld32(c->r[ESP]));
+    for (d = 0; d < 14 && fp >= c->r[ESP] && fp - c->r[ESP] < (1u << 20) && !(fp & 3); d++) {
+        ret = ld32(fp + 4);
+        fprintf(stderr, " %08x", ret);
+        if (ld32(fp) <= fp) break;
+        fp = ld32(fp);
+    }
+    fputc('\n', stderr);
+}
+
 static void sys_bsd_call(Cpu *c, int sysenter)
 {
     /* i386 libSystem puts the length of the arguments in the upper 16 bits */
     uint32_t n = no_nocancel(c->r[EAX] & 0xffff);
     if (!sysenter) g_arg_base = c->r[ESP];
     g_call_eip = c->eip;
+    sys_trace_chain(c, n);
     if (g_log) {
         if (g_log > 1) sys_log_stamp();
         fprintf(stderr, "[bsd %u %s] %08x %08x %08x %08x\n", n, sys_name(n), arg(0), arg(1), arg(2), arg(3));
@@ -2651,14 +2694,30 @@ static void sys_bsd_call(Cpu *c, int sysenter)
     case 333:                               /* __pthread_canceled(action): enable/disable/test for the calling thread */
         HOST(syscall(333, (int)arg(0)));
         return;
-    case 328:                               /* __pthread_kill(thread, sig): only one thread */
+    case 328:                               /* __pthread_kill(thread port, sig) */
+        if (!thread_by_port(arg(0))) {
+            /* a thread of another process (Wine's server suspends client threads this way): the port is that
+               process's host thread, its rosetta receives the signal like any other */
+            HOST(syscall(328, arg(0), (int)arg(1)));
+            return;
+        }
         if (arg(1)) sig_schedule((int)arg(1), 0);
         set_result(c, 0, 0);
         return;
-    case SYS_sigaltstack:
-        if (arg(1)) { st32(arg(1), 0); st32(arg(1) + 4, 0); st32(arg(1) + 8, SS_DISABLE); }
+    case SYS_sigaltstack: {                 /* (ss, oss): stack_t = sp, size, flags; per guest thread */
+        uint32_t ss = arg(0), oss = arg(1);
+        int have = c->alt_size && !(c->alt_flags & SS_DISABLE), on = have && c->r[ESP] - c->alt_sp < c->alt_size;
+        if (oss) { st32(oss, c->alt_sp); st32(oss + 4, c->alt_size); st32(oss + 8, (have ? 0 : SS_DISABLE) | (on ? SS_ONSTACK : 0)); }
+        if (ss) {
+            uint32_t f = ld32(ss + 8);
+            if (on) { set_result(c, 0, EPERM); return; }
+            if (f & SS_DISABLE) c->alt_flags = SS_DISABLE;
+            else if (ld32(ss + 4) < MINSIGSTKSZ) { set_result(c, 0, ENOMEM); return; }
+            else { c->alt_sp = ld32(ss); c->alt_size = ld32(ss + 4); c->alt_flags = 0; }
+        }
         set_result(c, 0, 0);
         return;
+    }
     case SYS_kill:
         /* Signals the translator uses itself (SIGSEGV, SIGBUS, SIGILL, ...) sent to itself are only marked pending.
            All others go through the host: its disposition matches the guest's (handler or blocked: caught and
@@ -3086,6 +3145,78 @@ static void sys_bsd_call(Cpu *c, int sysenter)
     }
 }
 
+/* ---------- local descriptor table (i386_set_ldt / i386_get_ldt, segment registers) ----------
+ *
+ * Wine gives every thread its own LDT selector whose base is the thread environment block, and loads it into %fs.
+ * The table lives here (as on xnu, one per process); a selector with the table bit (4) set takes its base from it.
+ * Descriptors are kept as the two little-endian words the guest passes. */
+
+#define LDT_SIZE 8192
+#define LDT_AUTO_ALLOC 0xffffffffu
+static uint32_t g_ldt[LDT_SIZE][2];
+
+static uint32_t ldt_base(uint32_t sel)
+{
+    uint32_t i = (sel >> 3) & (LDT_SIZE - 1), lo = g_ldt[i][0], hi = g_ldt[i][1];
+    return (lo >> 16) | ((hi & 0xff) << 16) | (hi & 0xff000000u);
+}
+
+uint32_t seg_get(Cpu *c, int sreg)
+{
+    if (sreg == 4) return c->fs_sel ? c->fs_sel : 0x1f;
+    if (sreg == 5) return c->gs_sel ? c->gs_sel : 0x37;
+    return sreg == 1 ? 0x17 : 0x1f;
+}
+
+void seg_set(Cpu *c, int sreg, uint32_t sel)
+{
+    sel &= 0xffff;
+    if (sreg != 4 && sreg != 5) return;    /* flat model: cs/ds/es/ss stay */
+    if (sreg == 4) {
+        c->fs_sel = sel;
+        c->fs_base = (sel & 4) ? ldt_base(sel) : 0;
+    } else {
+        /* 0x37 is the thread register of the system (base from thread_fast_set_cthread_self): keep its base */
+        if ((sel & 4) && sel != 0x37) c->gs_base = ldt_base(sel);
+        c->gs_sel = sel == 0x37 ? 0 : sel;
+    }
+    if (g_log) fprintf(stderr, "[segment %s] %04x base %08x\n", sreg == 4 ? "fs" : "gs", sel,
+                       sreg == 4 ? c->fs_base : c->gs_base);
+}
+
+/* i386_set_ldt(start, descriptors, count): returns the first index; LDT_AUTO_ALLOC takes the first free run */
+static void ldt_set(Cpu *c)
+{
+    uint32_t start = arg(0), p = arg(1), n = arg(2), i;
+    if (n == 0 || n > LDT_SIZE) { set_result(c, 0, EINVAL); return; }
+    if (start == LDT_AUTO_ALLOC) {
+        uint32_t run = 0;
+        for (i = 16; i < LDT_SIZE && run < n; i++) run = (g_ldt[i][0] | g_ldt[i][1]) ? 0 : run + 1;
+        if (run < n) { set_result(c, 0, ENOMEM); return; }
+        start = i - n;
+    }
+    if (start >= LDT_SIZE || start + n > LDT_SIZE) { set_result(c, 0, EINVAL); return; }
+    for (i = 0; i < n; i++) {
+        g_ldt[start + i][0] = p ? ld32(p + 8 * i) : 0;
+        g_ldt[start + i][1] = p ? ld32(p + 8 * i + 4) : 0;
+    }
+    /* the running thread's selectors follow a changed entry (other threads reload theirs themselves) */
+    if ((c->fs_sel & 4) && (c->fs_sel >> 3) >= start && (c->fs_sel >> 3) < start + n) c->fs_base = ldt_base(c->fs_sel);
+    if ((c->gs_sel & 4) && (c->gs_sel >> 3) >= start && (c->gs_sel >> 3) < start + n) c->gs_base = ldt_base(c->gs_sel);
+    if (g_log) fprintf(stderr, "[i386_set_ldt] %u..%u base %08x\n", start, start + n - 1, ldt_base(start << 3 | 7));
+    set_result(c, start, 0);
+}
+
+/* i386_get_ldt(start, descriptors, count): copies out, returns the number */
+static void ldt_get(Cpu *c)
+{
+    uint32_t start = arg(0), p = arg(1), n = arg(2), i;
+    if (start >= LDT_SIZE) { set_result(c, 0, EINVAL); return; }
+    if (n > LDT_SIZE - start) n = LDT_SIZE - start;
+    for (i = 0; i < n; i++) { st32(p + 8 * i, g_ldt[start + i][0]); st32(p + 8 * i + 4, g_ldt[start + i][1]); }
+    set_result(c, n, 0);
+}
+
 /* ---------- machine-dependent (int $0x82) ---------- */
 
 void sys_machine(Cpu *c)
@@ -3097,6 +3228,12 @@ void sys_machine(Cpu *c)
     case 3:                                 /* thread_fast_set_cthread_self: base of gs */
         c->gs_base = arg(0);
         c->r[EAX] = 0x37;                   /* selector as under Intel 10.5 */
+        return;
+    case 5:                                 /* i386_set_ldt */
+        ldt_set(c);
+        return;
+    case 6:                                 /* i386_get_ldt */
+        ldt_get(c);
         return;
     default:
         fprintf(stderr, "rosetta: machine-dependent call %u not implemented yet (eip %08x)\n", n, c->eip);
