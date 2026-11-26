@@ -438,6 +438,49 @@ static OSStatus_ get_cfstring(Cpu *c, uint32_t obj, const Addr *a, uint32_t gsiz
     return 0;
 }
 
+/* kAudioHardwarePropertyDeviceForUID ('duid'): an AudioValueTranslation (in, in size, out, out size) whose input is
+   the guest's CFStringRef and output a device id. The string's characters come through the guest's CoreFoundation, the
+   lookup is the host's with a host CFString of them. AudioQueue asks this for kAudioQueueProperty_CurrentDevice (Wine
+   sets the device by its UID) and fails with kAudioQueueErr_InvalidDevice without it */
+static int is_for_uid(uint32_t sel) { return sel == FOUR('d','u','i','d'); }
+
+static OSStatus_ get_for_uid(Cpu *c, uint32_t obj, const Addr *a, uint32_t gsize, uint32_t gdata)
+{
+    static void *(*cf_create)(void *, const char *, uint32_t);
+    static void (*cf_release)(void *);
+    struct { void *in; uint32_t in_size; void *out; uint32_t out_size; } t;
+    uint32_t in, out, fn, r = 0, args[4], id = 0, n = sizeof t;
+    void *h;
+    char s[512];
+    OSStatus_ e;
+    if (ld32(gsize) < 16) return ERR_BAD_PROPERTY_SIZE;
+    in = ld32(gdata); out = ld32(gdata + 8);
+    if (!in || !out || ld32(gdata + 12) < 4) return ERR_BAD_PROPERTY_SIZE;
+    if (!cf_create) {
+        if (!g_cf) g_cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY | RTLD_LOCAL);
+        if (g_cf) {
+            cf_create = (void *(*)(void *, const char *, uint32_t))dlsym(g_cf, "CFStringCreateWithCString");
+            cf_release = (void (*)(void *))dlsym(g_cf, "CFRelease");
+        }
+        if (!cf_create || !cf_release) return ERR_UNKNOWN_PROPERTY;
+    }
+    fn = thunk_guest_symbol("/CoreFoundation.framework/", "_CFStringGetCString");
+    if (!fn || !ld32(in) || gcall_start(c)) return ERR_UNKNOWN_PROPERTY;
+    s[0] = 0;
+    args[0] = ld32(in); args[1] = (uint32_t)(uintptr_t)s; args[2] = sizeof s; args[3] = 0x08000100;   /* UTF-8 */
+    if (guest_call(c, fn, args, 4, &r, 2000) || !(r & 0xff)) return ERR_UNKNOWN_PROPERTY;
+    if (!(h = cf_create(0, s, 0x08000100))) return ERR_UNKNOWN_PROPERTY;
+    t.in = &h; t.in_size = sizeof h; t.out = &id; t.out_size = sizeof id;
+    e = UNLOCKED(((OSStatus_ (*)(uint32_t, const Addr *, uint32_t, const void *, uint32_t *, void *))SYM(AudioObjectGetPropertyData))(
+        obj, a, 0, 0, &n, &t));
+    cf_release(h);
+    if (e) return e;
+    st32(out, id);
+    st32(gdata + 12, 4);
+    st32(gsize, 16);
+    return 0;
+}
+
 /* get: data of the guest's size (ioSize at gsize) into gdata */
 static OSStatus_ get_data(Cpu *c, uint32_t obj, const Addr *a, uint32_t qsize, uint32_t qdata, uint32_t gsize, uint32_t gdata)
 {
@@ -445,7 +488,12 @@ static OSStatus_ get_data(Cpu *c, uint32_t obj, const Addr *a, uint32_t qsize, u
     uint8_t *p, *q = 0;
     OSStatus_ e;
     int kind = prop_kind(a->sel);
-    if (kind == 'x' || kind == 'n') return ERR_UNKNOWN_PROPERTY;
+    if (is_for_uid(a->sel)) return get_for_uid(c, obj, a, gsize, gdata);
+    if (kind == 'x' || kind == 'n') {
+        if (g_ca_log > 0) fprintf(stderr, "[ca]   property %c%c%c%c not convertible\n", (char)(a->sel >> 24),
+                                  (char)(a->sel >> 16), (char)(a->sel >> 8), (char)a->sel);
+        return ERR_UNKNOWN_PROPERTY;
+    }
     if (kind == 'c') return get_cfstring(c, obj, a, gsize, gdata);
     if (!(p = buf(n + qsize))) return ERR_BAD_PROPERTY_SIZE;
     if (qsize && qdata) {                    /* qualifier: words (device ids, class ids) */
@@ -494,6 +542,7 @@ static OSStatus_ get_size(uint32_t obj, const Addr *a, uint32_t qsize, uint32_t 
     uint8_t q[64];
     uint32_t k;
     int kind = prop_kind(a->sel);
+    if (is_for_uid(a->sel)) { *n = 16; return 0; }      /* sizeof (AudioValueTranslation) in the guest */
     if (kind == 'x' || kind == 'n') return ERR_UNKNOWN_PROPERTY;
     if (qsize > sizeof q) qsize = sizeof q;
     for (k = 0; k + 4 <= qsize; k += 4) *(uint32_t *)(void *)(q + k) = ld32(qdata + k);
@@ -530,7 +579,7 @@ static int c_AudioObjectHasProperty(Cpu *c)
 {
     Addr a;
     addr_in(&a, A(1));
-    if (prop_kind(a.sel) == 'x') RET(0);
+    if (prop_kind(a.sel) == 'x' && !is_for_uid(a.sel)) RET(0);
     RET(UNLOCKED(((OSStatus_ (*)(uint32_t, const Addr *))SYM(AudioObjectHasProperty))(A(0), &a)) & 0xff);
 }
 
