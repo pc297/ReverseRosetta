@@ -42,7 +42,11 @@ void jit_thread_unregister(Cpu *c);                /* thread terminated */
 
 /* interrupt (watchdog in thread.c): catch the running thread at the next block start; 1: done */
 int jit_interrupt(void);
+/* the same, first only the blocks translated near where that host thread is now (cheap); 1: done. If it is not
+   caught by the next round, jit_interrupt halts all of them */
+int jit_interrupt_near(void *host_thread);
 extern volatile int g_in_code, g_patched;      /* thread is in translated code; block starts stopped */
+extern volatile int g_patched_near;            /* ... only those near it (jit_interrupt_near) */
 extern volatile unsigned g_dispatcher_rounds;    /* dispatcher rounds (progress) */
 void jit_new_mapped(uint32_t a, uint32_t len);   /* translation cache: mmap without MAP_FIXED landed on pages with old code */
 

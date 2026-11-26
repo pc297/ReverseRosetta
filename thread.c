@@ -159,7 +159,7 @@ static volatile int g_watchdog_quit;
 static pthread_t g_watchdog_thread;
 static pthread_mutex_t g_wd_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wd_cv = PTHREAD_COND_INITIALIZER;     /* stop wakes it at once */
-static unsigned long g_st_watchdog;
+static unsigned long g_st_watchdog, g_st_watchdog_near;
 
 static void watchdog_sleep(void)
 {
@@ -204,8 +204,13 @@ static void *watchdog(void *arg)
         if (g_checkpoint_idle && g_checkpoint_fn) run_locked(g_checkpoint_fn);
         v = g_dispatcher_rounds;
         who = g_thread_waiting || (g_sig_pending & ~g_sig_mask);
-        if (who && v == prev && g_in_code && !g_patched) {
-            if (++jam >= 2) { if (jit_interrupt()) g_st_watchdog++; jam = 0; }
+        if (who && v == prev && g_in_code && (!g_patched || g_patched_near)) {
+            if (++jam >= 2) {
+                /* first only the blocks near where it runs; if that has not caught it by the next round, all */
+                Cpu *cur = g_thread_cur;
+                if (!g_patched && cur && jit_interrupt_near(cur->host_thread)) { g_st_watchdog_near++; jam = 1; }
+                else { if (jit_interrupt()) g_st_watchdog++; jam = 0; }
+            }
         } else jam = 0;
         prev = v;
     }
@@ -493,7 +498,8 @@ void thread_after_fork(Cpu *c, int watchdog_again)
 
 void thread_stats(void)
 {
-    if (g_watchdog_on) fprintf(stderr, "rosetta: watchdog stopped a thread in a loop %lu times\n", g_st_watchdog);
+    if (g_watchdog_on) fprintf(stderr, "rosetta: watchdog stopped a thread in a loop %lu times (%lu first near it)\n",
+                               g_st_watchdog, g_st_watchdog_near);
     if (g_st_wq)
         fprintf(stderr, "rosetta: work queues: %lu items in %d threads\n", g_st_wq, g_wq_threads);
     if (g_st_created) {

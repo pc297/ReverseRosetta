@@ -574,7 +574,7 @@ static void framecode_build(void)
  * jumps, calls, inline caches), and at a block start the guest state is complete (as when chaining). The dispatcher
  * restores everything. Race with the translator (map, code): the watchdog writes only while the thread is in
  * translated code; Dekker pair g_in_code / g_patch_wants (one core, thread switches order the memory accesses). */
-volatile int g_in_code, g_patch_wants, g_patched;
+volatile int g_in_code, g_patch_wants, g_patched, g_patched_near;
 volatile unsigned g_dispatcher_rounds;
 static struct { uint32_t *loc, prev, eip; } *g_up;
 static int g_nup, g_up_max;
@@ -596,7 +596,8 @@ static void head_note(uint32_t *head, uint32_t *exit_ptr)
     g_head[g_nhead].exit_ptr = exit_ptr;
     g_nhead++;
 }
-static unsigned long g_st_interrupted, g_st_ub_starts;
+static unsigned long g_st_interrupted, g_st_ub_starts, g_st_near, g_st_near_starts;
+static int g_halt_batch;                    /* block_starts_halt leaves the cache maintenance to up_sync */
 
 /* replace the first instruction at o with fresh (remember the old one); fresh = 0: "bl interrupt" */
 static void block_starts_halt(uint32_t *o, uint32_t eip, uint32_t fresh)
@@ -609,8 +610,23 @@ static void block_starts_halt(uint32_t *o, uint32_t eip, uint32_t fresh)
     g_up[g_nup].eip = eip;
     g_nup++;
     *o = fresh;
-    sys_icache_invalidate(o, 4);
+    if (!g_halt_batch) sys_icache_invalidate(o, 4);
 }
+
+/* cache maintenance for the words g_up[from..to) at once: every line to memory, one sync, every line out of the
+   instruction cache, one sync and isync. sys_icache_invalidate per word does the same with its own syncs each time,
+   which made halting tens of thousands of block starts (Wine) cost milliseconds */
+static void up_sync(int from, int to)
+{
+    int i;
+    if (from >= to) return;
+    for (i = from; i < to; i++) __asm__ volatile("dcbst 0,%0" : : "r"(g_up[i].loc) : "memory");
+    __asm__ volatile("sync" : : : "memory");
+    for (i = from; i < to; i++) __asm__ volatile("icbi 0,%0" : : "r"(g_up[i].loc) : "memory");
+    __asm__ volatile("sync\n\tisync" : : : "memory");
+}
+
+static int in_code_cache(uint32_t pc);
 
 /* Watchdog (without the thread lock): bind the running thread to the next block start. 1: done */
 /* Debugging (ROSETTA_STATE=1): SIGUSR2 halts the running guest thread at the next block start, the dispatcher
@@ -656,32 +672,102 @@ static void state_signal(int sig)
     jit_interrupt();
 }
 
+/* room in g_up for every block start (before halting; not while another thread is suspended: it may hold the malloc
+   lock) */
+static void up_room(void)
+{
+    int need = (int)g_nused + VAR_N + g_nhead + 256;
+    if (g_up_max < need) {
+        void *n = realloc(g_up, (size_t)need * sizeof *g_up);
+        if (n) { g_up = n; g_up_max = need; }
+    }
+}
+
+/* halt the block starts (and loop heads) whose code lies in [lo, hi) */
+static void halt_range(uint32_t lo, uint32_t hi)
+{
+    uint32_t i, a;
+    for (i = 0; i < g_nused; i++) {
+        uint32_t h = g_inuse[i];
+        a = (uint32_t)(uintptr_t)g_map[h].code;
+        if (a - lo < hi - lo && g_map[h].eip && g_map[h].eip != 0xffffffffu) block_starts_halt(g_map[h].code, g_map[h].eip, 0);
+    }
+    for (i = 0; i < VAR_N; i++) {
+        a = (uint32_t)(uintptr_t)g_var[i].code;
+        if (g_var[i].code && a - lo < hi - lo && g_var[i].loc != 0xffffffffu) block_starts_halt(g_var[i].code, g_var[i].loc, 0);
+    }
+    for (i = 0; i < (uint32_t)g_nhead; i++) {
+        a = (uint32_t)(uintptr_t)g_head[i].head;
+        if (a - lo < hi - lo)
+            block_starts_halt(g_head[i].head, 0, B_((uint32_t)(uintptr_t)g_head[i].exit_ptr - (uint32_t)(uintptr_t)g_head[i].head));
+    }
+}
+
 int jit_interrupt(void)
 {
-    uint32_t i;
     int r = 0;
     g_patch_wants = 1;
-    if (g_in_code && (!g_patched || !g_no_smc) && g_cache && g_interrupt) {
-        int need = (int)g_nused + VAR_N + g_nhead;
-        if (g_up_max < need) {
-            void *n = realloc(g_up, (size_t)need * sizeof *g_up);
-            if (n) { g_up = n; g_up_max = need; }
-        }
-        if (!g_patched) g_nup = 0;      /* (otherwise the starts halted for written code pages stay listed) */
-        for (i = 0; i < g_nused; i++) {
-            uint32_t h = g_inuse[i];
-            if (g_map[h].code && g_map[h].eip && g_map[h].eip != 0xffffffffu) block_starts_halt(g_map[h].code, g_map[h].eip, 0);
-        }
-        for (i = 0; i < VAR_N; i++)
-            if (g_var[i].code && g_var[i].loc != 0xffffffffu) block_starts_halt(g_var[i].code, g_var[i].loc, 0);
-        for (i = 0; i < (uint32_t)g_nhead; i++)
-            block_starts_halt(g_head[i].head, 0, B_((uint32_t)(uintptr_t)g_head[i].exit_ptr - (uint32_t)(uintptr_t)g_head[i].head));
+    if (g_in_code && (!g_patched || g_patched_near || !g_no_smc) && g_cache && g_interrupt) {
+        int from;
+        up_room();
+        if (!g_patched) g_nup = 0;      /* (otherwise the starts halted before stay listed: near, written code pages) */
+        from = g_nup;
+        g_halt_batch = 1;
+        halt_range(0, 0xffffffffu);
+        g_halt_batch = 0;
+        up_sync(from, g_nup);
         g_patched = 1;
+        g_patched_near = 0;
         g_st_interrupted++;
         g_st_ub_starts += (unsigned long)g_nup;
         r = 1;
     }
     g_patch_wants = 0;
+    return r;
+}
+
+/* Watchdog, first try: where is the running thread (its PowerPC state, the thread stopped for that moment)? A loop
+   that keeps it away from the dispatcher was translated in one go, so its blocks lie together in the code cache:
+   halting the starts within NEAR_SPAN around that place usually catches it, at a few hundred words instead of every
+   block start of the program (Wine: tens of thousands, a hundred times a second while a timer thread waits for the
+   lock). In a native function or helper: the return address into the code cache (lr). 0: not in translated code
+   there, or nothing near, the caller halts everything */
+#define NEAR_SPAN (48 * 1024)
+int jit_interrupt_near(void *host_thread)
+{
+    mach_port_t port = host_thread ? pthread_mach_thread_np((pthread_t)host_thread) : MACH_PORT_NULL;
+    ppc_thread_state_t st;
+    mach_msg_type_number_t n = PPC_THREAD_STATE_COUNT;
+    uint32_t pc = 0, lr = 0;
+    int r = 0;
+    if (!port || !g_cache || !g_interrupt || g_patched) return 0;
+    up_room();
+    if (thread_suspend(port) != KERN_SUCCESS) return 0;
+    if (thread_get_state(port, PPC_THREAD_STATE, (thread_state_t)&st, &n) == KERN_SUCCESS) {
+#if __DARWIN_UNIX03
+        pc = st.__srr0; lr = st.__lr;
+#else
+        pc = st.srr0; lr = st.lr;
+#endif
+        if (!in_code_cache(pc)) pc = in_code_cache(lr) ? lr : 0;
+    }
+    g_patch_wants = 1;
+    if (pc && g_in_code && !g_patched) {
+        g_nup = 0;
+        g_halt_batch = 1;
+        halt_range(pc > NEAR_SPAN ? pc - NEAR_SPAN : 0, pc + NEAR_SPAN);
+        g_halt_batch = 0;
+        up_sync(0, g_nup);
+        if (g_nup) {
+            g_patched = 1;
+            g_patched_near = 1;
+            g_st_near++;
+            g_st_near_starts += (unsigned long)g_nup;
+            r = 1;
+        }
+    }
+    g_patch_wants = 0;
+    thread_resume(port);
     return r;
 }
 
@@ -697,12 +783,11 @@ static void up_reserve(void)
 static void unpatch(void)
 {
     int i;
-    for (i = g_nup - 1; i >= 0; i--) {
-        *g_up[i].loc = g_up[i].prev;
-        sys_icache_invalidate(g_up[i].loc, 4);
-    }
+    for (i = g_nup - 1; i >= 0; i--) *g_up[i].loc = g_up[i].prev;
+    up_sync(0, g_nup);
     g_nup = 0;
     g_patched = 0;
+    g_patched_near = 0;
 }
 
 static uint32_t interrupt_eip(uint32_t host)
@@ -10562,6 +10647,8 @@ void jit_stats(void)
     if (g_st_interrupted)
         fprintf(stderr, "rosetta: interrupted %lu times (%lu block starts and loop heads stopped)\n", g_st_interrupted,
                 g_st_ub_starts);
+    if (g_st_near)
+        fprintf(stderr, "rosetta: interrupted near the thread %lu times (%lu starts stopped)\n", g_st_near, g_st_near_starts);
     if (g_cache_loaded) {
         mach_timebase_info_data_t tb;
         mach_timebase_info(&tb);
