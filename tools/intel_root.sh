@@ -5,13 +5,13 @@
 # a stub library at the same path is replaced). Symbolic links in frameworks are taken along. Nothing is installed.
 R=$(cd "$(dirname "$0")/.." && pwd)
 Q=${1:-$R/intel/raw}
-W=$R/intel/root
+W=${ROSETTA_INTEL:-$R/intel/root}
 cd "$Q" || exit 1
 mkdir -p "$W"
 n=0; d=0
 find System/Library Library usr/lib -type f 2>/dev/null > /tmp/iw_files.txt
 while read -r f; do
-  m=$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  m=$(od -N 4 -An -tx1 "$f" 2>/dev/null | tr -d ' \n')
   case "$m" in
     cafebabe) lipo -info "$f" 2>/dev/null | grep -q i386 || continue
               mkdir -p "$W/$(dirname "$f")"

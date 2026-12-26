@@ -30,7 +30,7 @@ echo "$n system libraries copied into the root as i386"
 find "$W/" -type f > /tmp/ir_all.txt     # (the slash: intel/root may be a symbolic link)
 : > /tmp/ir_dylibs.txt
 while read -r f; do
-  k=$(head -c 16 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  k=$(od -N 16 -An -tx1 "$f" 2>/dev/null | tr -d ' \n')
   case "$k" in cefaedfe07000000????????06000000) echo "$f" >> /tmp/ir_dylibs.txt ;; esac
 done < /tmp/ir_all.txt
 grep -v ' ' /tmp/ir_dylibs.txt > /tmp/ir_dylibs2.txt     # skip paths with spaces (Spotlight importers)

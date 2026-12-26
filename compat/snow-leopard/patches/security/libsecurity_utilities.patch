@@ -1,0 +1,29 @@
+diff --git a/lib/dyldcache.cpp b/lib/dyldcache.cpp
+index e45f4e2..99af798 100644
+--- a/lib/dyldcache.cpp
++++ b/lib/dyldcache.cpp
+@@ -24,6 +24,11 @@
+ //
+ // dyldcache - access layer to the DYLD Shared Library Cache file
+ //
++#include <mach/machine.h>
++#ifndef CPU_SUBTYPE_ARM_V7
++#define CPU_SUBTYPE_ARM_V7		((cpu_subtype_t) 9)
++#endif
++
+ #include "dyldcache.h"
+ 
+ 
+diff --git a/lib/vproc++.cpp b/lib/vproc++.cpp
+index 9c3500d..500575f 100644
+--- a/lib/vproc++.cpp
++++ b/lib/vproc++.cpp
+@@ -27,7 +27,7 @@
+ //
+ #include "vproc++.h"
+ #include <security_utilities/debugging.h>
+-#include </usr/local/include/vproc_priv.h>
++#include <vproc_priv.h>
+ 
+ 
+ namespace Security {

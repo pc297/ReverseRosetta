@@ -19,6 +19,7 @@
 #include "cpu.h"
 #include "commpage.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <mach/mach.h>
@@ -40,6 +41,8 @@ static void ptr_code(uint32_t ent, uint32_t target, const uint8_t *c, size_t n)
     code(COMMPAGE_BASE + target, c, n);
 }
 
+uint32_t rr_spin_lock_value = 1u;
+
 int commpage_create(void)
 {
     vm_address_t a = COMMPAGE_BASE;
@@ -48,7 +51,15 @@ int commpage_create(void)
         return -1;
     }
     memcpy((void *)(uintptr_t)COMMPAGE_BASE, "commimpa", 8);
-    st16(COMMPAGE_BASE + 0x1e, 7);
+    int sl = getenv("ROSETTA_SL_COMMPAGE") != NULL;
+    st16(COMMPAGE_BASE + 0x1e, sl ? 9 : 7);
+    rr_spin_lock_value = sl ? 0xffffffffu : 1u;
+
+    if (sl) {
+        /* CPU index: the guest advertises one virtual CPU. */
+        static const uint8_t c[] = { 0xb8, 0, 0, 0, 0, 0xc3 };
+        code(COMMPAGE_BASE + 0x1e0, c, sizeof c);
+    }
     st32(COMMPAGE_BASE + 0x20, CAP_MMX | CAP_SSE | CAP_SSE2 | CAP_SSE3 | CAP_CACHE64 | CAP_UP | (1u << 16));
     st16(COMMPAGE_BASE + 0x26, 64);
     {   /* lock cmpxchg %edx,(%ecx); ret */
@@ -80,6 +91,14 @@ int commpage_create(void)
         static const uint8_t c[] = { 0x8b, 0x54, 0x24, 0x04, 0x31, 0xc0, 0xb9, 0x01, 0x00, 0x00, 0x00,
                                      0xf0, 0x0f, 0xb1, 0x0a, 0x75, 0x01, 0xc3, 0xf3, 0x90, 0xeb, 0xee };
         code(COMMPAGE_BASE + 0x260, c, sizeof c);
+
+        /* Snow Leopard expects -1 rather than 1 for a held spinlock.
+           Replace the immediate operand of movl $1,%ecx. */
+        if (sl) {
+            static const uint8_t locked[] = { 0xff, 0xff, 0xff, 0xff };
+            code(COMMPAGE_BASE + 0x227, locked, sizeof locked);
+            code(COMMPAGE_BASE + 0x267, locked, sizeof locked);
+        }
     }
     {   /* spin_unlock: movl 4(%esp),%edx; movl $0,(%edx); ret */
         static const uint8_t c[] = { 0x8b, 0x54, 0x24, 0x04, 0xc7, 0x02, 0x00, 0x00, 0x00, 0x00, 0xc3 };

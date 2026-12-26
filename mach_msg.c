@@ -668,7 +668,7 @@ void mach_msg_stats(void)
 
 /* buffer per thread (Cpu.msg): during mach_msg the thread lock is free, another thread can send */
 static mach_msg_return_t guest_mach_msg_call(Cpu *c, uint32_t msg, mach_msg_option_t option, uint32_t send_size, uint32_t receive,
-                                            mach_port_t name, mach_msg_timeout_t deadline, mach_port_t message, uint64_t *host);
+                                            mach_port_t name, mach_msg_timeout_t deadline, mach_port_t message, uint64_t *host, uint32_t reply_msg);
 
 static mach_msg_return_t guest_mach_msg(Cpu *c, uint32_t msg, mach_msg_option_t option, uint32_t send_size, uint32_t receive,
                                        mach_port_t name, mach_msg_timeout_t deadline, mach_port_t message)
@@ -677,16 +677,16 @@ static mach_msg_return_t guest_mach_msg(Cpu *c, uint32_t msg, mach_msg_option_t 
     mach_msg_return_t r;
     int id;
     if (g_msg_measure < 0) g_msg_measure = getenv("ROSETTA_STATS") != 0;
-    if (!g_msg_measure) return guest_mach_msg_call(c, msg, option, send_size, receive, name, deadline, message, 0);
+    if (!g_msg_measure) return guest_mach_msg_call(c, msg, option, send_size, receive, name, deadline, message, 0, msg);
     id = (option & MACH_SEND_MSG) && send_size >= 24 ? (int)ld32(msg + 20) : 0;
     t0 = mach_absolute_time();
-    r = guest_mach_msg_call(c, msg, option, send_size, receive, name, deadline, message, &host);
+    r = guest_mach_msg_call(c, msg, option, send_size, receive, name, deadline, message, &host, msg);
     msg_stat(id, host, mach_absolute_time() - t0 - host);
     return r;
 }
 
 static mach_msg_return_t guest_mach_msg_call(Cpu *c, uint32_t msg, mach_msg_option_t option, uint32_t send_size, uint32_t receive,
-                                            mach_port_t name, mach_msg_timeout_t deadline, mach_port_t message, uint64_t *host)
+                                            mach_port_t name, mach_msg_timeout_t deadline, mach_port_t message, uint64_t *host, uint32_t reply_msg)
 {
     size_t need = (send_size > receive ? send_size : receive) + 256;
     mach_msg_return_t r;
@@ -704,6 +704,27 @@ static mach_msg_return_t guest_mach_msg_call(Cpu *c, uint32_t msg, mach_msg_opti
     g_buffer_size = c->msg_size;
     if (option & MACH_SEND_MSG) {
         memcpy(g_buffer, (const void *)(uintptr_t)msg, send_size);
+
+        /* RR-CVMS1: private compiler service for translated applications. */
+        if (send_size >= 32 + sizeof("com.apple.cvmsServ")) {
+            const char *cvms = getenv("ROSETTA_PRIVATE_CVMS");
+            uint32_t cvms_id = ld32(msg + 20);
+
+            if (cvms && strcmp(cvms, "1") == 0 &&
+                !(ld32(msg) & MACH_MSGH_BITS_COMPLEX) &&
+                (cvms_id == 402 || cvms_id == 404) &&
+                memcmp(g_buffer + 32, "com.apple.cvmsServ",
+                       sizeof("com.apple.cvmsServ")) == 0) {
+
+                memcpy(g_buffer + 32, "com.rrlab.cvmsServ",
+                       sizeof("com.rrlab.cvmsServ"));
+
+                fprintf(stderr,
+                        "[RR CVMS] request %u: com.rrlab.cvmsServ\n",
+                        (unsigned)cvms_id);
+            }
+        }
+
         msg_swap(g_buffer, send_size, 1);
         if (g_ats_port && ((mach_msg_header_t *)g_buffer)->msgh_remote_port == g_ats_port && send_size >= 24) {
             ats_type = ((mach_msg_header_t *)g_buffer)->msgh_id;
@@ -713,6 +734,24 @@ static mach_msg_return_t guest_mach_msg_call(Cpu *c, uint32_t msg, mach_msg_opti
         }
         ats_search = send_size >= 160 && ((mach_msg_header_t *)g_buffer)->msgh_id == BS_LOOK_UP &&
                     !strncmp((const char *)(g_buffer + 32), ATS_SERVICE, 128);
+        /* RR-FONT-PRIVATE1: translated font service routing. */
+        if (send_size >= 160 &&
+            ((mach_msg_header_t *)g_buffer)->msgh_id == BS_LOOK_UP &&
+            getenv("ROSETTA_PRIVATE_FONTS") &&
+            !strcmp(getenv("ROSETTA_PRIVATE_FONTS"), "1")) {
+            const char *rr = (const char *)(g_buffer + 32);
+
+            if (!strncmp(rr, "com.apple.FontServer", 128) ||
+                !strncmp(rr, "com.apple.FontObjectsServer", 128) ||
+                !strncmp(rr, "com.apple.FontWorker", 128) ||
+                !strncmp(rr, "com.apple.FontWorker.ATS", 128)) {
+                memcpy(g_buffer + 36, "rrlab", 5);
+
+                fprintf(stderr, "[RR PRIVATE] guest lookup: %s\n",
+                        (char *)(g_buffer + 32));
+            }
+        }
+
         basic_info = send_size >= 40 && ((mach_msg_header_t *)g_buffer)->msgh_id == HOST_INFO_ID &&
                      swap32(*(uint32_t *)(g_buffer + 32)) == HOST_BASIC_INFO;    /* flavor, still in guest order */
         send_size = efi_query(g_buffer, send_size);
@@ -762,7 +801,7 @@ received:
         uint32_t n = k->msgh_size, t = 0;
         if (r == MACH_RCV_TOO_LARGE) {
             msg_swap(g_buffer, sizeof *k, 0);
-            memcpy((void *)(uintptr_t)msg, g_buffer, sizeof *k);
+            memcpy((void *)(uintptr_t)reply_msg, g_buffer, sizeof *k);
             return r;
         }
         if (ats_search && n >= 40 && (k->msgh_bits & MACH_MSGH_BITS_COMPLEX)) g_ats_port = *(uint32_t *)(g_buffer + 28);
@@ -780,7 +819,7 @@ received:
             uint32_t o;
             for (o = 0; o + 4 <= t; o += 4) w_swap(g_buffer, n + o);
         }
-        memcpy((void *)(uintptr_t)msg, g_buffer, n + t);
+        memcpy((void *)(uintptr_t)reply_msg, g_buffer, n + t);
     }
     return r;
 }
@@ -939,6 +978,55 @@ void mach_trap(Cpu *c, int n, uint32_t base)
         }
         return;
     }
+
+    case 32: {
+        /* RR-CVMS2: mach_msg_overwrite_trap, without scatter lists. */
+        uint32_t m = arg(0);
+        uint32_t opt = arg(1);
+        uint32_t send = arg(2);
+        uint32_t receive = arg(3);
+        uint32_t name = arg(4);
+        uint32_t deadline = arg(5);
+        uint32_t notify = arg(6);
+        uint32_t reply = arg(7);
+        uint32_t scatter = arg(8);
+        int unsupported = scatter != 0;
+
+#ifdef MACH_RCV_OVERWRITE
+        if (opt & MACH_RCV_OVERWRITE)
+            unsupported = 1;
+#endif
+
+        if (!reply)
+            reply = m;
+
+        fprintf(stderr,
+                "[RR MACH32] send=%08x receive=%08x "
+                "sizes=%u/%u scatter=%u\n",
+                m, reply, send, receive, scatter);
+
+        if ((opt & MACH_RCV_MSG) && unsupported) {
+            fprintf(stderr,
+                    "[RR MACH32] unsupported scatter receive\n");
+            c->r[EAX] = MACH_RCV_INVALID_TYPE;
+            return;
+        }
+
+        c->r[EAX] = (uint32_t)guest_mach_msg_call(
+            c, m, (mach_msg_option_t)opt,
+            send, receive, name, deadline, notify,
+            0, reply);
+
+        fprintf(stderr, "[RR MACH32] result=%08x\n", c->r[EAX]);
+
+        if (c->r[EAX] == 0 && (opt & MACH_RCV_MSG))
+            fprintf(stderr,
+                    "[RR MACH32] received id=%u size=%u\n",
+                    ld32(reply + 20), ld32(reply + 4));
+
+        return;
+    }
+
     case 33: c->r[EAX] = (uint32_t)semaphore_signal(arg(0)); return;
     case 34: c->r[EAX] = (uint32_t)semaphore_signal_all(arg(0)); return;
     case 35: c->r[EAX] = (uint32_t)semaphore_signal_thread(arg(0), arg(1)); return;   /* pthread_cond_signal */

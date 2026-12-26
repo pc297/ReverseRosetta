@@ -1,0 +1,18 @@
+diff --git a/src/entropy.cpp b/src/entropy.cpp
+index ea3dd88..a65d0bb 100644
+--- a/src/entropy.cpp
++++ b/src/entropy.cpp
+@@ -37,11 +37,13 @@
+ //
+ #include "entropy.h"
+ #include "dtrace.h"
++#include <sys/queue.h>
+ #include <sys/sysctl.h>
+ #include <mach/clock_types.h>
+ #include <mach/mach_time.h>
+ #include <errno.h>
+ #include <security_utilities/logging.h>
++#include <sys/queue.h>
+ #include <sys/sysctl.h>
+ #include <security_utilities/debugging.h>
+ 

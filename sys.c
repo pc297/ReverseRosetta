@@ -1,3 +1,5 @@
+#include <mach/semaphore.h>
+#include <sys/time.h>
 /* sys.c - BSD system calls of the guest.
  *
  * i386 Darwin: "int $0x80" or sysenter, eax = number, arguments from esp+4 (or ecx+4), 64-bit arguments in two
@@ -30,6 +32,9 @@
 #include <sys/uio.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <net/if.h>
+#include <net/route.h>
+#include <sys/sockio.h>
 #include <sys/select.h>
 #include <poll.h>
 #include <sys/sysctl.h>
@@ -343,7 +348,7 @@ static const AttrType g_attr_cmn[] = {
     { 0x40, 'w', 2 }, { 0x80, 'w', 2 }, { 0x100, 'w', 1 }, { 0x200, 'w', 2 }, { 0x400, 'w', 2 }, { 0x800, 'w', 2 },
     { 0x1000, 'w', 2 }, { 0x2000, 'w', 2 }, { 0x4000, 'b', 32 }, { 0x8000, 'w', 1 }, { 0x10000, 'w', 1 },
     { 0x20000, 'w', 1 }, { 0x40000, 'w', 1 }, { 0x200000, 'w', 1 }, { 0x400000, 'r', 1 }, { 0x800000, 'b', 16 },
-    { 0x1000000, 'b', 16 }, { 0x2000000, 'q', 1 }, { 0x4000000, 'q', 1 }, { 0, 0, 0 } };
+    { 0x1000000, 'b', 16 }, { 0x2000000, 'q', 1 }, { 0x4000000, 'q', 1 }, { 0x8000000, 'r', 1 }, { 0, 0, 0 } };
 static const AttrType g_attr_vol[] = {
     { 0x1, 'w', 1 }, { 0x2, 'w', 1 }, { 0x4, 'q', 1 }, { 0x8, 'q', 1 }, { 0x10, 'q', 1 }, { 0x20, 'q', 1 },
     { 0x40, 'q', 1 }, { 0x80, 'w', 1 }, { 0x100, 'w', 1 }, { 0x200, 'w', 1 }, { 0x400, 'w', 1 }, { 0x800, 'w', 1 },
@@ -411,14 +416,43 @@ static void attr_swap_fields(uint32_t a, uint32_t o, uint32_t len, const struct 
 
 /* swap the result of one entry (length in front, at guest address a, at most size bytes, already copied raw);
    returns the length of the entry */
-static uint32_t attr_swap(uint32_t a, uint32_t size, const struct attrlist *l, int isdir)
+static uint32_t attr_swap(uint32_t a, uint32_t size, const struct attrlist *l, int isdir, uint32_t options)
 {
     uint32_t len;
     if (size < 4) return 0;
     len = *(uint32_t *)(uintptr_t)a;     /* host byte order */
     st32(a, len);
     if (len > size) len = size;
-    attr_swap_fields(a, 4, len, l, "getattrlist", isdir);
+    /* SL6: Returned attribute set precedes ordinary fields. */
+    if (l->commonattr & 0x80000000u) {
+        struct attrlist actual = *l;
+        uint32_t bits[5];
+        int i;
+
+        if (len < 24) return len;
+
+        for (i = 0; i < 5; i++) {
+            bits[i] = *(uint32_t *)(uintptr_t)(a + 4 + i * 4);
+            st32(a + 4 + i * 4, bits[i]);
+        }
+
+        /* FSOPT_PACK_INVAL_ATTRS retains requested field slots. */
+        if (!(options & 8u)) {
+            actual.commonattr = bits[0];
+            actual.volattr = bits[1];
+            actual.dirattr = bits[2];
+            actual.fileattr = bits[3];
+            actual.forkattr = bits[4];
+        }
+
+        actual.commonattr &= ~0x80000000u;
+
+        attr_swap_fields(a, 24, len, &actual,
+                         "getattrlist", isdir);
+    } else {
+        attr_swap_fields(a, 4, len, l,
+                         "getattrlist", isdir);
+    }
     return len;
 }
 
@@ -522,7 +556,7 @@ static void rt_msgs_swap(uint32_t a, uint32_t n)
             sw32(p + 4); sw32(p + 8); sw16(p + 12); if (type == 0x13) sw32(p + 16);
             break;
         default:
-            if ((type >= 1 && type <= 0xb) || type == 0x14) {   /* rt_msghdr, rt_msghdr2: index, then words */
+            if ((type >= 1 && type <= 0xb) || type == 0x11 || type == 0x14) {   /* rt_msghdr, rt_msghdr2: index, then words */
                 addrs = *(uint32_t *)(uintptr_t)(p + 12); head = 92;
                 sw16(p + 4); sw32_range(p, 8, 92);
             }
@@ -531,6 +565,131 @@ static void rt_msgs_swap(uint32_t a, uint32_t n)
         if (head && head <= len) rt_addrs_swap(p + head, p + len, addrs);
         p += len;
     }
+}
+
+
+/* RR-NET2: read-only PF_ROUTE compatibility. */
+
+typedef char rr_rt_header_size[
+    sizeof(struct rt_msghdr) == 92 ? 1 : -1];
+
+typedef char rr_rt_addrs_offset[
+    offsetof(struct rt_msghdr, rtm_addrs) == 12 ? 1 : -1];
+
+static unsigned char rr_route_fds[65536];
+
+static int rr_route_is(int fd)
+{
+    return (unsigned int)fd < sizeof(rr_route_fds)
+        && rr_route_fds[fd];
+}
+
+static void rr_route_mark(int fd, int route)
+{
+    if ((unsigned int)fd < sizeof(rr_route_fds))
+        rr_route_fds[fd] = route != 0;
+}
+
+static ssize_t rr_route_read(int fd, uint32_t guest, uint32_t n)
+{
+    int route = rr_route_is(fd);
+    ssize_t r = f_read(fd, (void *)(uintptr_t)guest, n);
+
+    if (route && r > 0) {
+        rt_msgs_swap(guest, (uint32_t)r);
+        if (g_log)
+            fprintf(stderr, "[RRNET2] route reply: %ld bytes\n",
+                    (long)r);
+    }
+    return r;
+}
+
+static ssize_t rr_route_write(int fd, uint32_t guest, uint32_t n)
+{
+    uint8_t *copy;
+    uint32_t p, addrs, off, k, len, step;
+    ssize_t r;
+    int saved;
+
+    if (!rr_route_is(fd))
+        return f_write(fd, (void *)(uintptr_t)guest, n);
+
+    /* Only translate validated, read-only route queries. */
+    if (n < 92 || n > 65535 ||
+        ld16(guest) != n ||
+        ld8(guest + 2) != RTM_VERSION ||
+        (ld8(guest + 3) != RTM_GET &&
+         ld8(guest + 3) != 0x11)) {
+        if (g_log)
+            fprintf(stderr,
+    "[RRNET2] rejected: size=%u msglen=%u "
+    "version=%u expected=%u type=%u expected=%u "
+    "header=%u\n",
+    n,
+    n >= 2 ? ld16(guest) : 0,
+    n >= 3 ? ld8(guest + 2) : 0,
+    RTM_VERSION,
+    n >= 4 ? ld8(guest + 3) : 0,
+    RTM_GET,
+    (unsigned int)sizeof(struct rt_msghdr));
+        errno = EINVAL;
+        return -1;
+    }
+
+    addrs = ld32(guest + 12);
+
+    if (addrs & ~255u) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    off = 92;
+
+    for (k = 0; k < 8; k++) {
+        if (!(addrs & (1u << k)))
+            continue;
+
+        if (n - off < 2) {
+            errno = EINVAL;
+            return -1;
+        }
+
+        len = ld8(guest + off);
+        step = len ? (len + 3) & ~3u : 4;
+
+        if (step > n - off || (len && len < 2)) {
+            errno = EINVAL;
+            return -1;
+        }
+
+        off += step;
+    }
+
+    copy = malloc(n);
+    if (!copy) {
+        errno = ENOMEM;
+        return -1;
+    }
+
+    memcpy(copy, (void *)(uintptr_t)guest, n);
+    p = (uint32_t)(uintptr_t)copy;
+
+    sw16(p);
+    sw16(p + 4);
+    sw32_range(p, 8, 92);
+    rt_addrs_swap(p + 92, p + n, addrs);
+
+    r = f_write(fd, copy, n);
+    saved = errno;
+    free(copy);
+
+    if (g_log)
+        fprintf(stderr,
+            "[RRNET2] route query: %u bytes, write=%ld errno=%d\n",
+            n, (long)r, r < 0 ? saved : 0);
+
+    errno = saved;
+    return r;
 }
 
 /* the guest's own arguments (main.c, sys_set_args): the kernel knows this process as rosetta */
@@ -2009,8 +2168,8 @@ static void sys_bsd_call(Cpu *c, int sysenter)
         c->finished = 1;
         c->end_code = (int)arg(0);
         return;
-    case SYS_read: HOST(f_read((int)arg(0), PTR_ARG(1), arg(2))); return;
-    case SYS_write: HOST(f_write((int)arg(0), PTR_ARG(1), arg(2))); return;
+    case SYS_read: HOST(rr_route_read((int)arg(0), arg(1), arg(2))); return;
+    case SYS_write: HOST(rr_route_write((int)arg(0), arg(1), arg(2))); return;
     case SYS_open: {
         const char *p = gpath_open(arg(0), (int)arg(1));
         int r = -1;
@@ -2024,7 +2183,12 @@ static void sys_bsd_call(Cpu *c, int sysenter)
         if (sys_own_fd((int)arg(0))) { set_result(c, 0, 0); return; }   /* the translator's: the guest never had it */
         if ((int)arg(0) == g_macho_fd) g_macho_fd = -1;
         jit_fd_off((int)arg(0));
-        HOST(close((int)arg(0)));
+        {
+            int fd = (int)arg(0);
+            int r = close(fd);
+            if (r == 0) rr_route_mark(fd, 0);
+            HOST(r);
+        }
         return;
     case SYS_unlink: HOST(unlink((const char *)PTR_ARG(0))); return;
     case SYS_chdir: HOST(chdir((const char *)PTR_ARG(0))); return;
@@ -2038,12 +2202,23 @@ static void sys_bsd_call(Cpu *c, int sysenter)
     case SYS_issetugid: set_result(c, 0, 0); return;
     case SYS_getpgrp: set_result(c, (uint32_t)getpgrp(), 0); return;
     case SYS_access: HOST(access(gpath(arg(0)), (int)arg(1))); return;
-    case SYS_dup: HOST(dup((int)arg(0))); return;
+    case SYS_dup: {
+        int fd = (int)arg(0);
+        int r = dup(fd);
+        if (r >= 0) rr_route_mark(r, rr_route_is(fd));
+        HOST(r);
+        return;
+    }
     case SYS_dup2:
         if (sys_own_fd((int)arg(0))) { set_result(c, 0, EBADF); return; }
         sys_own_fd_move((int)arg(1));       /* the guest wants this number: the translator's descriptor moves away */
         jit_fd_off((int)arg(1));
-        HOST(dup2((int)arg(0), (int)arg(1)));
+        {
+            int fd = (int)arg(0);
+            int r = dup2(fd, (int)arg(1));
+            if (r >= 0) rr_route_mark(r, rr_route_is(fd));
+            HOST(r);
+        }
         return;
     case SYS_umask: set_result(c, umask((mode_t)arg(0)), 0); return;
     case SYS_getdtablesize: set_result(c, (uint32_t)getdtablesize(), 0); return;
@@ -2198,7 +2373,7 @@ static void sys_bsd_call(Cpu *c, int sysenter)
         attrlist_read(arg(1), &l);
         r = getattrlist(gpath(arg(0)), &l, b, size, (unsigned)arg(4));
         if (r < 0) { free(b); set_result(c, 0, errno); return; }
-        if (g_log && (l.commonattr & ATTR_CMN_NAME) && size >= 12) {   /* the name comes first after the length */
+        if (g_log && !(l.commonattr & 0x80000000u) && (l.commonattr & ATTR_CMN_NAME) && size >= 12) {   /* the name comes first after the length */
             int32_t o = *(int32_t *)((uint8_t *)b + 4);
             uint32_t n = *(uint32_t *)((uint8_t *)b + 8);
             fprintf(stderr, "[getattrlist] %s: attributes %08x/%08x/%08x/%08x, name \"%.*s\"\n", gpath(arg(0)), l.commonattr,
@@ -2212,7 +2387,7 @@ static void sys_bsd_call(Cpu *c, int sysenter)
             if (!(l.commonattr & ATTR_CMN_OBJTYPE) && (l.dirattr || l.fileattr || l.forkattr) &&
                 ((arg(4) & FSOPT_NOFOLLOW) ? lstat(gpath(arg(0)), &st) : stat(gpath(arg(0)), &st)) == 0)
                 isdir = S_ISDIR(st.st_mode) != 0;
-            attr_swap(arg(2), size, &l, isdir);
+            attr_swap(arg(2), size, &l, isdir, arg(4));
         }
         set_result(c, 0, 0);
         return;
@@ -2229,7 +2404,7 @@ static void sys_bsd_call(Cpu *c, int sysenter)
         memcpy(PTR_ARG(2), b, size);
         for (i = 0; i < count && o + 4 <= size; i++) {    /* entries one after another, each with the length in front */
             uint32_t lg = *(uint32_t *)(b + o);
-            attr_swap(arg(2) + o, size - o, &l, -1);
+            attr_swap(arg(2) + o, size - o, &l, -1, arg(7));
             if (!lg) break;
             o += (lg + 3) & ~3u;
         }
@@ -2319,7 +2494,16 @@ static void sys_bsd_call(Cpu *c, int sysenter)
     case SYS_fpathconf: HOST(fpathconf((int)arg(0), (int)arg(1))); return;
     /* Sockets: addresses (sockaddr_un, sockaddr_in) are byte-identical on both sides (length byte, family byte, port
        and address in network byte order); swapped are length pointers, option values, msghdr/iovec and control data */
-    case SYS_socket: HOST(socket((int)arg(0), (int)arg(1), (int)arg(2))); return;
+    case SYS_socket: {
+        int domain = (int)arg(0);
+        const char *enabled = getenv("ROSETTA_SL_COMMPAGE");
+        int fd = socket(domain, (int)arg(1), (int)arg(2));
+        if (fd >= 0)
+            rr_route_mark(fd, domain == PF_ROUTE &&
+                enabled && !strcmp(enabled, "1"));
+        HOST(fd);
+        return;
+    }
     case SYS_connect: HOST(f_connect((int)arg(0), (const struct sockaddr *)PTR_ARG(1), (socklen_t)arg(2))); return;
     case SYS_bind: HOST(bind((int)arg(0), (const struct sockaddr *)PTR_ARG(1), (socklen_t)arg(2))); return;
     case SYS_listen: HOST(listen((int)arg(0), (int)arg(1))); return;
@@ -2463,6 +2647,13 @@ static void sys_bsd_call(Cpu *c, int sysenter)
     case SYS_fcntl: {
         int cmd = (int)arg(1);
         switch (cmd) {
+        case F_DUPFD: {
+            int fd = (int)arg(0);
+            int r = fcntl(fd, cmd, (int)arg(2));
+            if (r >= 0) rr_route_mark(r, rr_route_is(fd));
+            HOST(r);
+            return;
+        }
         case F_GETPATH: HOST(fcntl((int)arg(0), cmd, PTR_ARG(2))); return;
         case F_GETLK: case F_SETLK: case F_SETLKW: {
             /* struct flock (i386 and PowerPC): l_start (64) @0, l_len (64) @8, l_pid @16, l_type (16) @20,
@@ -2519,6 +2710,43 @@ static void sys_bsd_call(Cpu *c, int sysenter)
     }
     case SYS_ioctl: {
         unsigned long req = arg(1);
+        /* RR-NET3: native interface flags in guest byte order. */
+        if (req == 0xc0206911UL) {
+            struct ifreq iface;
+            uint32_t a = arg(2);
+
+            typedef char rr_ifreq_size[
+                sizeof(struct ifreq) == 32 ? 1 : -1];
+
+            typedef char rr_ifreq_flags_offset[
+                offsetof(struct ifreq, ifr_flags) == 16 ? 1 : -1];
+
+            typedef char rr_ifreq_flags_size[
+                sizeof(iface.ifr_flags) == 2 ? 1 : -1];
+
+            typedef char rr_ifreq_ioctl_check[
+                SIOCGIFFLAGS == 0xc0206911UL ? 1 : -1];
+
+            memset(&iface, 0, sizeof(iface));
+            memcpy(iface.ifr_name,
+                   (const void *)(uintptr_t)a, IFNAMSIZ);
+
+            if (ioctl((int)arg(0), SIOCGIFFLAGS, &iface) < 0) {
+                set_result(c, 0, errno);
+                return;
+            }
+
+            st16(a + 16, (uint16_t)iface.ifr_flags);
+
+            if (g_log)
+                fprintf(stderr,
+                    "[RRNET3] interface %.*s flags=0x%04x\n",
+                    IFNAMSIZ, iface.ifr_name,
+                    (unsigned int)(uint16_t)iface.ifr_flags);
+
+            set_result(c, 0, 0);
+            return;
+        }
         if (req == TIOCGETA) {
             struct termios t;
             uint32_t a = arg(2);
@@ -2686,6 +2914,83 @@ static void sys_bsd_call(Cpu *c, int sysenter)
     case 334:                               /* __semwait_signal(cond, mutex, timeout, relative, sec, nsec), also the
                                                _nocancel variant (423): usleep, nanosleep, pthread_cond_timedwait;
                                                only numbers and port names, interruptible (EINTR for the handler) */
+        /* SL4: Snow Leopard i386 passes a 64-bit timeout in two words. */
+        if (getenv("ROSETTA_SL_COMMPAGE") &&
+            strcmp(getenv("ROSETTA_SL_COMMPAGE"), "1") == 0 &&
+            arg(2)) {
+            semaphore_t cond = (semaphore_t)arg(0);
+            semaphore_t mutex = (semaphore_t)arg(1);
+            uint64_t sec = (uint64_t)arg(4) |
+                           ((uint64_t)arg(5) << 32);
+            int64_t nsec = (int32_t)arg(6);
+            mach_timespec_t then;
+            kern_return_t kr;
+            int err;
+            int truncated = 0;
+
+            if (sec >> 32) {
+                sec = 0xffffffffULL;
+                nsec = 0;
+                truncated = 1;
+            }
+
+            if (nsec < 0 || nsec >= 1000000000LL) {
+                set_result(c, 0, EINVAL);
+                return;
+            }
+
+            if (!arg(3)) {
+                struct timeval now;
+                int64_t now_nsec;
+
+                if (gettimeofday(&now, NULL) < 0) {
+                    set_result(c, 0, errno);
+                    return;
+                }
+
+                now_nsec = (int64_t)now.tv_usec * 1000;
+
+                if (sec < (uint64_t)now.tv_sec ||
+                    (sec == (uint64_t)now.tv_sec &&
+                     nsec <= now_nsec)) {
+                    sec = 0;
+                    nsec = 0;
+                } else {
+                    sec -= (uint64_t)now.tv_sec;
+                    nsec -= now_nsec;
+                    if (nsec < 0) {
+                        sec--;
+                        nsec += 1000000000LL;
+                    }
+                }
+            }
+
+            then.tv_sec = (unsigned int)sec;
+            then.tv_nsec = (int)nsec;
+
+            /* SL5: release the translation lock during timed waits. */
+            {
+                FREE_ON;
+                kr = mutex ?
+                    semaphore_timedwait_signal(cond, mutex, then) :
+                    semaphore_timedwait(cond, then);
+                FREE_OFF;
+            }
+
+            if (kr == KERN_SUCCESS)
+                err = truncated ? EINTR : 0;
+            else if (kr == KERN_ABORTED)
+                err = EINTR;
+            else if (kr == KERN_OPERATION_TIMED_OUT)
+                err = ETIMEDOUT;
+            else
+                err = EINVAL;
+
+            set_result(c, 0, err);
+            return;
+        }
+
+        /* Preserve the original Leopard and untimed-wait paths. */
         HOST(f_syscall(334, (int)arg(0), (int)arg(1), (int)arg(2), (int)arg(3), (long)arg(4), (int)arg(5)));
         return;
     case 332:                               /* __pthread_markcancel(thread port): guest threads are host threads, so */
@@ -2734,6 +3039,21 @@ static void sys_bsd_call(Cpu *c, int sysenter)
     case 294:                               /* shared_region_check_np: no shared i386 region */
         set_result(c, 0, EINVAL);
         return;
+    case 372: {                             /* Snow Leopard: thread_selfid() */
+        extern uint64_t rr_host_syscall64(int, ...) __asm__("_syscall");
+        uint64_t tid;
+        int e;
+
+        errno = 0;
+        tid = rr_host_syscall64(372);
+        e = errno;
+
+        if (!e)
+            c->r[EDX] = (uint32_t)(tid >> 32);
+
+        set_result(c, (uint32_t)tid, e);
+        return;
+    }
     case 366:                               /* bsdthread_register(_thread_start, _wqthread, sizeof pthread) */
         set_result(c, 0, thread_register(arg(0), arg(1), arg(2)));
         return;

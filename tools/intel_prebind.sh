@@ -9,7 +9,7 @@ gcc -O2 -Wall -o build/prebind tools/prebind.c || exit 1
 find "$W/" -type f > /tmp/vb_all.txt     # (the slash: intel/root may be a symbolic link)
 : > /tmp/vb_dylibs.txt
 while read -r f; do
-  k=$(head -c 16 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  k=$(od -N 16 -An -tx1 "$f" 2>/dev/null | tr -d ' \n')
   case "$k" in cefaedfe07000000????????06000000) echo "$f" >> /tmp/vb_dylibs.txt ;; esac
 done < /tmp/vb_all.txt
 if [ "$1" != -n ] && [ ! -f intel/root_before_prebind.tar ]; then

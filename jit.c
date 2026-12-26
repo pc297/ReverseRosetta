@@ -1928,9 +1928,31 @@ static Cond cond_helper(int k)
 {
     int kk = k >> 1, negated = k & 1;
     uint32_t *cont_sub = 0, *cont_sz = 0, *done1 = 0, *cont_logic = 0, *done2 = 0;
+    uint32_t *done_incdec = 0;
     g_st_cond_helper++;
     flags_put();
     xf_all_done();                       /* before the branches: all paths the same (the C path calls c_call) */
+    /* ROSETTA OPT: preserved INC/DEC carry */
+    if (kk == 1 && !g_poison) {
+        uint32_t *is_inc, *not_incdec;
+
+        e(LWZ(0, OFF(cc_op), RCPU));
+        e(CMPWI(0, 0, CC_INC));
+        is_inc = p; e(BC_(BO_TRUE, CR_EQ, 0));
+
+        e(CMPWI(0, 0, CC_DEC));
+        not_incdec = p; e(BC_(BO_FALSE, CR_EQ, 0));
+
+        bc_set(is_inc, p);
+        e(LWZ(3, OFF(cc_cin), RCPU));
+        e(CMPWI(0, 3, 0));
+
+        if (negated)
+            e(CRNOR(CR_EQ, CR_EQ, CR_EQ));
+
+        done_incdec = p; e(B_(0));
+        bc_set(not_incdec, p);
+    }
     if (kk != 0 && kk != 5 && !g_poison) {    /* overflow and parity only through C */
         e(LWZ(0, OFF(cc_op), RCPU));
         e(LWZ(11, OFF(cc_size), RCPU));
@@ -1970,6 +1992,10 @@ static Cond cond_helper(int k)
     e(LI(4, k));
     c_call((void *)op_condition);
     e(CMPWI(0, 3, 0));
+    if (done_incdec) {
+        *done_incdec = B_((uint32_t)(uintptr_t)p -
+                         (uint32_t)(uintptr_t)done_incdec);
+    }
     if (done1) { *done1 = B_((uint32_t)(uintptr_t)p - (uint32_t)(uintptr_t)done1); }
     if (done2) { *done2 = B_((uint32_t)(uintptr_t)p - (uint32_t)(uintptr_t)done2); }
     return cond_mk(CR_EQ, 0);
@@ -7737,12 +7763,14 @@ static int cp_bit(Cpu *c, int do_set)   /* lock btsl/btrl %eax,(%edx): signed bi
 }
 static int cp_bts(Cpu *c) { return cp_bit(c, 1); }
 static int cp_btr(Cpu *c) { return cp_bit(c, 0); }
+extern uint32_t rr_spin_lock_value;
+
 static int cp_spin_try(Cpu *c)          /* spin_lock_try(p): 1 if it was free (then taken) */
 {
     uint32_t p = cp_arg(c, 0), m = ld32(p);
     cp_cmp(c, 0, m);
-    if (!m) st32(p, 1);
-    c->r[EDX] = p; c->r[ECX] = 1; c->r[EAX] = !m;
+    if (!m) st32(p, rr_spin_lock_value);
+    c->r[EDX] = p; c->r[ECX] = rr_spin_lock_value; c->r[EAX] = !m;
     return 0;
 }
 static int cp_spin_lock(Cpu *c)         /* spin_lock(p): without threads the lock is free (otherwise the guest would hang forever) */
@@ -7752,8 +7780,8 @@ static int cp_spin_lock(Cpu *c)         /* spin_lock(p): without threads the loc
        first lets other threads run and then calls again */
     if (g_threads > 1 && ld32(p)) { c->yield = 1; return 1; }
     cp_cmp(c, 0, ld32(p));
-    st32(p, 1);
-    c->r[EDX] = p; c->r[ECX] = 1; c->r[EAX] = 0;
+    st32(p, rr_spin_lock_value);
+    c->r[EDX] = p; c->r[ECX] = rr_spin_lock_value; c->r[EAX] = 0;
     return 0;
 }
 static int cp_spin_unlock(Cpu *c) { c->r[EDX] = cp_arg(c, 0); st32(c->r[EDX], 0); return 0; }

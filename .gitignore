@@ -6,3 +6,20 @@ tools/screen_grab
 tools/window_list
 tools/host_symbol
 tools/input_send
+
+# External installation files and local caches
+/intel/root/
+/intel/root_*/
+/intel/source_manifest_10.6.8/
+*.dmg
+*.iso
+*.pkg
+*.log
+*.db
+*.sqlite
+*.keychain
+*.o
+*.a
+*.pre-*
+*.bak
+*.orig
